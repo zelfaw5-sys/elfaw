@@ -1,0 +1,105 @@
+name: Marketplace verification
+on:
+  push:
+    branches: [marketplace-verification]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    services:
+      mongo:
+        image: mongo:4.4
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongo --quiet --eval 'db.adminCommand({ping: 1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install and run Marketplace
+        run: |
+          npm install --no-audit --no-fund
+          npm run seed
+          mkdir -p evidence
+          npm start > evidence/server.log 2>&1 &
+          for i in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:3000/ > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail http://127.0.0.1:3000/
+          npm test | tee evidence/api.txt
+      - name: Capture the running app and MongoDB
+        shell: bash
+        run: |
+          docker exec "${{ job.services.mongo.id }}" mongo 'mongodb://127.0.0.1:27017/Marketplace' --quiet --eval '
+            print("Connection URI: mongodb://127.0.0.1:27017/Marketplace");
+            print("Database: " + db.getName());
+            print("Collections: " + db.getCollectionNames().join(", "));
+            print("Categories:");
+            db.categories.find({}, {_id:0}).sort({name:1}).forEach(printjson);
+            print("Example product:");
+            printjson(db.product.findOne({}, {_id:0}));' | tee evidence/database.txt
+          python - <<'PY'
+          from pathlib import Path
+          from html import escape
+          for name, title in [('database', 'MongoDB shell output'), ('api', 'Marketplace API test output')]:
+              source = Path('evidence', name + '.txt').read_text()
+              html = '<!doctype html><meta charset="utf-8"><style>body{font:20px system-ui;margin:36px;color:#14252c;background:#fff}pre{font:17px/1.5 monospace;background:#f2f5f7;padding:24px}</style>'
+              Path('evidence', name + '.html').write_text(html + '<h1>' + title + '</h1><pre>' + escape(source) + '</pre>')
+          PY
+          chrome() {
+            google-chrome --headless --no-sandbox --disable-dev-shm-usage --window-size=1140,630 --hide-scrollbars "$@" >/dev/null 2>&1
+          }
+          chrome --screenshot="$PWD/evidence/welcome.png" 'http://127.0.0.1:3000/'
+          chrome --screenshot="$PWD/evidence/products.png" 'http://127.0.0.1:3000/products'
+          chrome --screenshot="$PWD/evidence/database.png" "file://$PWD/evidence/database.html"
+          chrome --screenshot="$PWD/evidence/api.png" "file://$PWD/evidence/api.html"
+      - name: Build the screenshot document
+        run: |
+          python -m pip install 'python-docx==1.2.0'
+          python - <<'PY'
+          from pathlib import Path
+          from docx import Document
+          from docx.shared import Inches, Pt
+          from zipfile import ZipFile
+
+          doc = Document()
+          section = doc.sections[0]
+          section.top_margin = section.bottom_margin = Inches(1)
+          section.left_margin = section.right_margin = Inches(1)
+          for style in ('Normal', 'Heading 1', 'Title'):
+              doc.styles[style].font.name = 'Times New Roman'
+          doc.styles['Normal'].font.size = Pt(12)
+          doc.add_paragraph('COMP229 Assignment 3', 'Title')
+          doc.add_paragraph('Marketplace runtime evidence')
+          doc.add_paragraph('Source repository https://github.com/zelfaw5-sys/elfaw')
+          figures = [
+              ('MongoDB database', 'database', 'MongoDB shell output shows the connection URI, the Marketplace database, both collections, and sample documents.'),
+              ('Express welcome response', 'welcome', 'The application responded at http://127.0.0.1:3000/.'),
+              ('Product API tests', 'api', 'The live HTTP test exercised create, read, update, and delete, plus invalid requests and the EJS endpoint.'),
+              ('EJS product list', 'products', 'The browser rendered records from MongoDB at http://127.0.0.1:3000/products.'),
+          ]
+          for i, (heading, name, caption) in enumerate(figures):
+              if i:
+                  doc.add_page_break()
+              doc.add_heading(heading, level=1)
+              doc.add_picture(str(Path('evidence', name + '.png')), width=Inches(6.5))
+              doc.add_paragraph(caption)
+          path = 'COMP229_Assignment3_Screenshots.docx'
+          doc.save(path)
+          with ZipFile(path) as archive:
+              assert archive.testzip() is None
+              assert len([name for name in archive.namelist() if name.startswith('word/media/')]) == 4
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: COMP229-Assignment3-Screenshots
+          path: COMP229_Assignment3_Screenshots.docx
+          if-no-files-found: error
+          retention-days: 30
